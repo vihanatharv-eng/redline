@@ -137,6 +137,46 @@ export function computeHunks(
   });
 }
 
+/**
+ * Changes visible so far while the rewrite is still streaming in.
+ * The partial rewrite only covers the start of the passage, so we keep only the
+ * changes that sit before the last stretch both texts agree on; everything after
+ * that is still being written. `coveredTo` is the document position the preview reaches.
+ */
+export function previewHunks(
+  original: string,
+  partial: string,
+  base: number,
+): { hunks: Hunk[]; coveredTo: number } {
+  const lead = original.match(/^\s*/)?.[0] ?? "";
+  let body = partial.replace(/\s*\n+\s*/g, " ").trimStart();
+  // The last word may still be half-written; leave it out until the next chunk.
+  const lastSpace = body.search(/\s\S*$/);
+  body = lastSpace >= 0 ? body.slice(0, lastSpace + 1) : "";
+  const candidate = lead + body;
+
+  let offset = 0;
+  let covered = 0;
+  for (const part of diffWords(original, candidate)) {
+    if (part.added) continue;
+    offset += part.value.length;
+    if (!part.removed && part.value.trim()) covered = offset;
+  }
+
+  const hunks = diffToRawHunks(original, candidate)
+    .filter((h) => h.start < covered && h.end <= covered)
+    .map((h, i) => ({
+      id: `p${i}`,
+      from: base + h.start,
+      to: base + h.end,
+      deleteText: h.del,
+      insertText: h.ins,
+      ruleId: null,
+      reason: "",
+    }));
+  return { hunks, coveredTo: base + covered };
+}
+
 /** Apply hunks to a plain string (used by tests and as a sanity check). */
 export function applyHunksToText(original: string, base: number, hunks: Hunk[]): string {
   let out = original;

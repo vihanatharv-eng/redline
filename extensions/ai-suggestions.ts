@@ -6,6 +6,9 @@ import type { Hunk } from "../lib/types";
 
 export type Range = { from: number; to: number };
 
+/** Changes shown while the rewrite is still streaming in. Not reviewable until it finishes. */
+export type Preview = { hunks: Hunk[]; coveredTo: number };
+
 export type RedlineState = {
   hunks: Hunk[];
   activeId: string | null;
@@ -13,6 +16,8 @@ export type RedlineState = {
   pending: Range | null;
   /** Running count of hunks dropped because the user edited their words (only ever grows). */
   droppedTotal: number;
+  /** Streaming preview of the rewrite in progress. */
+  preview: Preview | null;
 };
 
 type Meta =
@@ -20,7 +25,8 @@ type Meta =
   | { type: "remove"; ids: string[]; accepted: boolean }
   | { type: "clear" }
   | { type: "activate"; id: string | null }
-  | { type: "pending"; range: Range | null };
+  | { type: "pending"; range: Range | null }
+  | { type: "preview"; preview: Preview | null };
 
 export const redlineKey = new PluginKey<RedlineState>("redline");
 
@@ -73,8 +79,28 @@ function applyHunk(tr: Transaction, h: Hunk) {
 
 function buildDecorations(state: RedlineState, doc: Parameters<typeof DecorationSet.create>[0]) {
   const decos: Decoration[] = [];
+  const preview = state.preview;
   if (state.pending && state.pending.to > state.pending.from) {
-    decos.push(Decoration.inline(state.pending.from, state.pending.to, { class: "rl-loading" }));
+    // Shimmer only the part of the passage the streaming rewrite hasn't reached yet.
+    const from = Math.min(Math.max(state.pending.from, preview?.coveredTo ?? state.pending.from), state.pending.to);
+    if (state.pending.to > from) decos.push(Decoration.inline(from, state.pending.to, { class: "rl-loading" }));
+  }
+  for (const h of preview?.hunks ?? []) {
+    if (h.to > h.from) decos.push(Decoration.inline(h.from, h.to, { class: "rl-del rl-preview" }));
+    if (h.insertText) {
+      decos.push(
+        Decoration.widget(
+          h.to,
+          () => {
+            const span = document.createElement("span");
+            span.className = "rl-ins rl-preview";
+            span.textContent = h.insertText;
+            return span;
+          },
+          { side: 1, key: `preview:${h.from}:${h.insertText}`, ignoreSelection: true, marks: [] },
+        ),
+      );
+    }
   }
   for (const h of state.hunks) {
     const active = h.id === state.activeId;
@@ -110,6 +136,8 @@ declare module "@tiptap/core" {
     redline: {
       setSuggestions: (hunks: Hunk[]) => ReturnType;
       setPendingRange: (range: Range | null) => ReturnType;
+      /** Show (or clear) the streaming preview. */
+      setPreview: (preview: Preview | null) => ReturnType;
       activateSuggestion: (id: string | null) => ReturnType;
       /** Accept one hunk (the active one if no id) as a single undo step. */
       acceptSuggestion: (id?: string) => ReturnType;
@@ -121,8 +149,10 @@ declare module "@tiptap/core" {
   }
 }
 
+const EMPTY: RedlineState = { hunks: [], activeId: null, pending: null, droppedTotal: 0, preview: null };
+
 export function getRedlineState(state: Parameters<typeof redlineKey.getState>[0]): RedlineState {
-  return redlineKey.getState(state) ?? { hunks: [], activeId: null, pending: null, droppedTotal: 0 };
+  return redlineKey.getState(state) ?? EMPTY;
 }
 
 export const AiSuggestions = Extension.create({
@@ -143,6 +173,12 @@ export const AiSuggestions = Extension.create({
         (range) =>
         ({ tr }) => {
           tr.setMeta(redlineKey, { type: "pending", range } satisfies Meta);
+          return true;
+        },
+      setPreview:
+        (preview) =>
+        ({ tr }) => {
+          tr.setMeta(redlineKey, { type: "preview", preview } satisfies Meta);
           return true;
         },
       activateSuggestion:
@@ -214,10 +250,10 @@ export const AiSuggestions = Extension.create({
       new Plugin<RedlineState>({
         key: redlineKey,
         state: {
-          init: () => ({ hunks: [], activeId: null, pending: null, droppedTotal: 0 }),
+          init: () => EMPTY,
           apply(tr, value) {
             const meta = tr.getMeta(redlineKey) as Meta | undefined;
-            let { hunks, activeId, pending, droppedTotal } = value;
+            let { hunks, activeId, pending, droppedTotal, preview } = value;
 
             // Accepted/rejected hunks leave first, so their own edit never counts as a conflict.
             if (meta?.type === "remove") hunks = hunks.filter((h) => !meta.ids.includes(h.id));
@@ -232,14 +268,21 @@ export const AiSuggestions = Extension.create({
               if (pending) {
                 pending = { from: tr.mapping.map(pending.from, 1), to: tr.mapping.map(pending.to, -1) };
               }
+              // The next streamed chunk recomputes the preview against the edited text.
+              preview = null;
             }
 
             if (meta?.type === "set") {
               hunks = meta.hunks;
               pending = null;
+              preview = null;
               activeId = hunks[0]?.id ?? null;
             }
-            if (meta?.type === "pending") pending = meta.range;
+            if (meta?.type === "pending") {
+              pending = meta.range;
+              if (!meta.range) preview = null;
+            }
+            if (meta?.type === "preview") preview = meta.preview;
             if (meta?.type === "activate") activeId = meta.id;
 
             // Putting the cursor inside a change makes it the active one. Deriving this from the
@@ -254,7 +297,7 @@ export const AiSuggestions = Extension.create({
               const sorted = [...hunks].sort((a, b) => a.from - b.from);
               activeId = sorted[0]?.id ?? null;
             }
-            return { hunks, activeId, pending, droppedTotal };
+            return { hunks, activeId, pending, droppedTotal, preview };
           },
         },
         props: {

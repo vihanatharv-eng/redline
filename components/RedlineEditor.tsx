@@ -5,7 +5,8 @@ import StarterKit from "@tiptap/starter-kit";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { AiSuggestions, getRedlineState, LEAF } from "@/extensions/ai-suggestions";
 import { SAMPLE_CONTENT, ruleById } from "@/lib/brand-rules.ts";
-import { computeHunks } from "@/lib/hunks.ts";
+import { computeHunks, previewHunks } from "@/lib/hunks.ts";
+import { readEvents } from "@/lib/stream.ts";
 import type { Hunk, SuggestAction, SuggestResponse } from "@/lib/types";
 import ChangesPanel, { RuleChip } from "./ChangesPanel";
 import RulesPanel from "./RulesPanel";
@@ -47,6 +48,7 @@ export default function RedlineEditor() {
   });
   const hunks = redline?.hunks ?? [];
   const activeId = redline?.activeId ?? null;
+  const previewCount = redline?.preview?.hunks.length ?? 0;
 
   useEffect(() => {
     fetch("/api/suggest")
@@ -100,18 +102,42 @@ export default function RedlineEditor() {
       setLoading(true);
       setStatus(null);
 
+      // The passage may move (or change) while the AI works. Only use it if its text is intact.
+      const intact = () => {
+        const range = getRedlineState(editor.state).pending;
+        return range && editor.state.doc.textBetween(range.from, range.to, undefined, LEAF) === text ? range : null;
+      };
+
       try {
         const res = await fetch("/api/suggest", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ text, action, instruction: steer }),
+          body: JSON.stringify({ text, action, instruction: steer, stream: true }),
         });
-        const data = (await res.json()) as SuggestResponse & { error?: string };
-        if (!res.ok || data.error) throw new Error(data.error || "Request failed.");
+        if (!res.ok || !res.body) {
+          let message = "Request failed.";
+          try {
+            message = ((await res.json()) as { error?: string }).error || message;
+          } catch {}
+          throw new Error(message);
+        }
 
-        // The passage may have moved (or changed) while we waited. Only apply if its text is intact.
-        const live = getRedlineState(editor.state).pending;
-        if (!live || editor.state.doc.textBetween(live.from, live.to, undefined, LEAF) !== text) {
+        // Show changes as the rewrite streams in; they become reviewable when it finishes.
+        let data: SuggestResponse | null = null;
+        for await (const event of readEvents(res.body)) {
+          if (event.type === "delta") {
+            const range = intact();
+            if (range) editor.commands.setPreview(previewHunks(text, event.text, range.from));
+          } else if (event.type === "done") {
+            data = event;
+          } else if (event.type === "error") {
+            throw new Error(event.error);
+          }
+        }
+        if (!data) throw new Error("The rewrite stopped early. Try again.");
+
+        const live = intact();
+        if (!live) {
           editor.commands.setPendingRange(null);
           setStatus({ kind: "error", text: "The text changed while the AI was working. Try again." });
           return;
@@ -246,7 +272,10 @@ export default function RedlineEditor() {
               {status.text}
             </span>
           ) : loading ? (
-            <span role="status">Asking for a rewrite…</span>
+            <span role="status">
+              Writing suggestions…
+              {previewCount > 0 && ` ${previewCount} so far. You can review them when it finishes.`}
+            </span>
           ) : (
             <span>
               <kbd>Tab</kbd> accept · <kbd>Esc</kbd> reject · <kbd>⌘/Ctrl</kbd>+<kbd>Z</kbd> undo one change ·{" "}

@@ -67,6 +67,21 @@ body {
   margin-left: 2px;
 }
 
+/* Changes still streaming in: shown, but not reviewable yet */
+.rl-preview {
+  opacity: 0.7;
+  cursor: default;
+  animation: rl-fade-in 0.18s ease-out;
+}
+@keyframes rl-fade-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 0.7;
+  }
+}
+
 /* The change Tab/Esc will act on */
 .rl-active {
   box-shadow: 0 0 0 2px var(--rl-accent);

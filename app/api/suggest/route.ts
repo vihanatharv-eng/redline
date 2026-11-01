@@ -1,6 +1,7 @@
 import { NextResponse, type NextRequest } from "next/server";
 import { mockSuggest } from "@/lib/mock.ts";
 import { buildMessages, instructionFor, parseModelReply, REWRITE_SCHEMA } from "@/lib/prompt.ts";
+import { readChatDeltas, RewriteExtractor, type StreamEvent } from "@/lib/stream.ts";
 import type { SuggestAction, SuggestResponse } from "@/lib/types";
 
 export const runtime = "nodejs";
@@ -44,15 +45,17 @@ function overLimit(ip: string): boolean {
   return false;
 }
 
-/** Keep the demo working when the live model can't be used: answer with the built-in rules instead. */
-function fallback(text: string, action: SuggestAction, notice: string) {
-  const result: SuggestResponse = { ...mockSuggest(text, action), notice };
-  return NextResponse.json(result);
-}
+const NOTICE = {
+  cap: "Today's live AI limit is used up, so this rewrite used the built-in rules.",
+  credit: "The live AI is out of credit or busy, so this rewrite used the built-in rules.",
+  down: "The live AI didn't respond, so this rewrite used the built-in rules.",
+  bad: "The live AI didn't return a usable rewrite, so this used the built-in rules.",
+};
 
-async function callModel(text: string, instruction: string, structured: boolean) {
+async function callModel(text: string, instruction: string, structured: boolean, stream: boolean) {
   const { apiKey, baseUrl, model, reasoningEffort } = config();
   const body: Record<string, unknown> = { model, messages: buildMessages(text, instruction) };
+  if (stream) body.stream = true;
   if (structured) {
     body.response_format = REWRITE_SCHEMA;
     if (reasoningEffort) body.reasoning_effort = reasoningEffort;
@@ -69,12 +72,98 @@ async function callModel(text: string, instruction: string, structured: boolean)
   });
 }
 
+/** Call the model, retrying once in plain mode if the provider rejects structured output. */
+async function requestModel(text: string, instruction: string, stream: boolean) {
+  let res = await callModel(text, instruction, true, stream);
+  if (res.status === 400) {
+    console.warn("Structured request rejected; retrying plain:", (await res.text()).slice(0, 300));
+    res = await callModel(text, instruction, false, stream);
+  }
+  return res;
+}
+
+function failureNotice(status: number) {
+  return status === 429 || status === 402 ? NOTICE.credit : NOTICE.down;
+}
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+/** Stream the built-in rules' rewrite word by word, so mock mode looks like the real thing. */
+async function streamMock(send: (e: StreamEvent) => void, text: string, action: SuggestAction, notice?: string) {
+  const result = mockSuggest(text, action);
+  const delay = Number(process.env.MOCK_STREAM_DELAY_MS ?? 28);
+  const tokens = result.rewrite.split(/(\s+)/);
+  let sofar = "";
+  for (const token of tokens) {
+    sofar += token;
+    if (token.trim()) {
+      send({ type: "delta", text: sofar });
+      if (delay > 0) await sleep(delay);
+    }
+  }
+  send({ type: "done", ...result, ...(notice ? { notice } : {}) });
+}
+
+async function streamLive(send: (e: StreamEvent) => void, text: string, action: SuggestAction, steer: string) {
+  const res = await requestModel(text, instructionFor(action, steer), true);
+  if (!res.ok || !res.body) {
+    console.error("Model error", res.status, (await res.text()).slice(0, 300));
+    return streamMock(send, text, action, failureNotice(res.status));
+  }
+  const extractor = new RewriteExtractor();
+  let full = "";
+  let lastSent = "";
+  let lastAt = 0;
+  for await (const delta of readChatDeltas(res.body)) {
+    full += delta;
+    const partial = extractor.push(delta);
+    const now = Date.now();
+    // Throttle to roughly 25 updates a second; the browser re-diffs on each one.
+    if (partial !== null && partial !== lastSent && now - lastAt > 40) {
+      send({ type: "delta", text: partial });
+      lastSent = partial;
+      lastAt = now;
+    }
+  }
+  try {
+    const parsed = parseModelReply(full);
+    send({ type: "done", ...parsed, mode: "live", model: config().model });
+  } catch (err) {
+    console.error("Unusable streamed reply", err);
+    return streamMock(send, text, action, NOTICE.bad);
+  }
+}
+
+function ndjson(run: (send: (e: StreamEvent) => void) => Promise<void>) {
+  const encoder = new TextEncoder();
+  const stream = new ReadableStream<Uint8Array>({
+    async start(controller) {
+      const send = (e: StreamEvent) => controller.enqueue(encoder.encode(JSON.stringify(e) + "\n"));
+      try {
+        await run(send);
+      } catch (err) {
+        console.error("Stream failed", err);
+        send({ type: "error", error: "Something went wrong while writing the suggestion. Try again." });
+      } finally {
+        controller.close();
+      }
+    },
+  });
+  return new Response(stream, {
+    headers: {
+      "Content-Type": "application/x-ndjson; charset=utf-8",
+      "Cache-Control": "no-cache, no-transform",
+      "X-Accel-Buffering": "no",
+    },
+  });
+}
+
 export async function GET() {
   return NextResponse.json({ mode: isLive() ? "live" : "mock", model: isLive() ? config().model : undefined });
 }
 
 export async function POST(req: NextRequest) {
-  let body: { text?: unknown; action?: unknown; instruction?: unknown };
+  let body: { text?: unknown; action?: unknown; instruction?: unknown; stream?: unknown };
   try {
     body = await req.json();
   } catch {
@@ -84,6 +173,7 @@ export async function POST(req: NextRequest) {
   const text = typeof body.text === "string" ? body.text : "";
   const action = body.action as SuggestAction;
   const steer = typeof body.instruction === "string" ? body.instruction.slice(0, MAX_STEER) : "";
+  const wantStream = body.stream === true;
 
   if (!text.trim()) return NextResponse.json({ error: "Nothing to rewrite." }, { status: 400 });
   if (text.length > MAX_TEXT)
@@ -92,36 +182,30 @@ export async function POST(req: NextRequest) {
   if (action === "steer" && !steer.trim())
     return NextResponse.json({ error: "Type an instruction to steer with." }, { status: 400 });
 
-  if (!isLive()) return NextResponse.json(mockSuggest(text, action));
+  const live = isLive();
+  const capped = live && overLimit(req.headers.get("x-forwarded-for")?.split(",")[0]?.trim() || "local");
 
-  const ip = req.headers.get("x-forwarded-for")?.split(",")[0]?.trim() || "local";
-  if (overLimit(ip)) {
-    return fallback(text, action, "Today's live AI limit is used up, so this rewrite used the built-in rules.");
+  if (wantStream) {
+    if (!live) return ndjson((send) => streamMock(send, text, action));
+    if (capped) return ndjson((send) => streamMock(send, text, action, NOTICE.cap));
+    return ndjson((send) => streamLive(send, text, action, steer));
   }
 
-  const instruction = instructionFor(action, steer);
+  // Non-streaming JSON, kept for scripts and simple clients.
+  if (!live) return NextResponse.json(mockSuggest(text, action));
+  if (capped) return NextResponse.json({ ...mockSuggest(text, action), notice: NOTICE.cap });
   try {
-    let res = await callModel(text, instruction, true);
-    // Some providers reject structured outputs or reasoning settings. Retry once in plain mode.
-    if (res.status === 400) {
-      console.warn("Structured request rejected; retrying plain:", (await res.text()).slice(0, 300));
-      res = await callModel(text, instruction, false);
-    }
+    const res = await requestModel(text, instructionFor(action, steer), false);
     if (!res.ok) {
       console.error("Model error", res.status, (await res.text()).slice(0, 300));
-      const why =
-        res.status === 429 || res.status === 402
-          ? "The live AI is out of credit or busy"
-          : "The live AI didn't respond";
-      return fallback(text, action, `${why}, so this rewrite used the built-in rules.`);
+      return NextResponse.json({ ...mockSuggest(text, action), notice: failureNotice(res.status) });
     }
-
     const data = (await res.json()) as { choices?: { message?: { content?: string } }[] };
     const parsed = parseModelReply(data.choices?.[0]?.message?.content ?? "");
     const result: SuggestResponse = { ...parsed, mode: "live", model: config().model };
     return NextResponse.json(result);
   } catch (err) {
     console.error("Suggest failed", err);
-    return fallback(text, action, "The live AI didn't return a usable rewrite, so this used the built-in rules.");
+    return NextResponse.json({ ...mockSuggest(text, action), notice: NOTICE.bad });
   }
 }
