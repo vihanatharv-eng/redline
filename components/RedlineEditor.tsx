@@ -36,7 +36,7 @@ export default function RedlineEditor() {
   const [loading, setLoading] = useState(false);
   const [status, setStatus] = useState<Status>(null);
   const [steer, setSteer] = useState("");
-  const [mode, setMode] = useState<{ mode: "live" | "mock"; model?: string } | null>(null);
+  const [mode, setMode] = useState<{ mode: SuggestResponse["mode"]; model?: string } | null>(null);
   const [hover, setHover] = useState<Hover>(null);
   const wrapRef = useRef<HTMLDivElement>(null);
 
@@ -54,7 +54,7 @@ export default function RedlineEditor() {
     fetch("/api/suggest")
       .then((r) => r.json())
       .then(setMode)
-      .catch(() => setMode(null));
+      .catch(() => setMode({ mode: "mock" }));
   }, []);
 
   // Tell the user when typing wiped out a suggestion, instead of it silently vanishing.
@@ -222,15 +222,27 @@ export default function RedlineEditor() {
           </form>
           <span
             className={`ml-auto rounded-full px-2 py-0.5 text-[11px] font-medium ${
-              mode?.mode === "live" ? "bg-emerald-50 text-emerald-700" : "bg-amber-50 text-amber-700"
+              mode?.mode === "live"
+                ? "bg-emerald-50 text-emerald-700"
+                : mode?.mode === "recorded"
+                  ? "bg-indigo-50 text-indigo-700"
+                  : "bg-amber-50 text-amber-700"
             }`}
             title={
               mode?.mode === "live"
                 ? `Rewrites come from ${mode.model}`
-                : "No API key set: rewrites come from built-in rules, not a model"
+                : mode?.mode === "recorded"
+                  ? `Make on-brand and Shorten replay answers ${mode.model} gave for the sample text. Your own text and instructions use built-in rules.`
+                  : "No API key set: rewrites come from built-in rules, not a model"
             }
           >
-            {mode?.mode === "live" ? `Live · ${mode.model}` : "Mock mode"}
+            {mode === null
+              ? "Loading"
+              : mode.mode === "live"
+                ? `Live · ${mode.model}`
+                : mode.mode === "recorded"
+                  ? `Recorded AI output · ${mode.model}`
+                  : "Mock mode"}
           </span>
         </div>
 

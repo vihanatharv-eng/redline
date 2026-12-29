@@ -4,6 +4,8 @@ Review, steer, accept and undo AI edits in a rich-text editor, with every change
 
 ![Redline: AI rewrites shown as tracked changes, with the brand rule behind each one](docs/screenshot.png)
 
+**[Try the demo](https://redline-sandy-iota.vercel.app)**: click into a paragraph and press **Make on-brand**. It replays answers recorded from a real model, so there is no key to abuse and nothing to pay for.
+
 The sample brand, Northwind Analytics, is made up.
 
 ## What it does
@@ -29,10 +31,13 @@ The sample brand, Northwind Analytics, is made up.
 npm install
 cp .env.example .env.local   # add LLM_API_KEY for live mode
 npm run dev                  # http://localhost:3000
-npm test                     # unit tests for the diff and reply-parsing logic
+npm test                     # unit tests for the diff, reply parsing, recordings and eval scoring
+npm run eval                 # score the saved model replies (see "Does the AI follow the rules?")
 ```
 
-Without an API key, the app runs in **mock mode**. Rewrites then come from built-in pattern rules instead of a model, so you can try the whole review flow at no cost.
+Without an API key, the app runs in **recorded mode**. **Make on-brand** and **Shorten** replay the answers `gemma4:12b` gave for the three sample paragraphs. They are the first answers it gave, unedited, and are saved in `lib/recordings.json`. Any other text, and every **Steer** instruction, uses built-in pattern rules instead, and the status bar says so.
+
+Set `REDLINE_MOCK=1` to use only the built-in rules (**mock mode**).
 
 To use a real model, set `LLM_API_KEY`. Redline talks to any OpenAI-compatible endpoint, and `.env.example` has presets:
 
@@ -61,9 +66,41 @@ lib/hunks.ts                  word diff → hunks → document positions; stream
 lib/stream.ts                 partial-JSON extractor, SSE and NDJSON readers
 lib/prompt.ts                 prompt and defensive reply parsing
 lib/mock.ts                   rule-based stand-in for the model
+lib/recorded.ts               replays saved model answers when there is no key
+evals/                        test passages, scoring and saved model replies
 lib/brand-rules.ts            the five rules and the sample copy
 components/                   editor, toolbar, hover card, changes panel, rules panel
 ```
+
+## Does the AI follow the rules?
+
+`npm run eval` checks rewrites of 24 passages written for this test. None of them are the demo's sample text. Some break one rule, some break several, and five are already fine and should come back unchanged. Every check is plain code (word lists, sentence lengths, exact facts), so no model grades another model.
+
+| Check | Built-in rules | gemma4:12b |
+| --- | --- | --- |
+| **Whole passage right** | 71% (17/24) | 90% (65/72) |
+| R1 No hype words | 100% (7/7) | 100% (21/21) |
+| R2 Plain verbs | 100% (7/7) | 100% (21/21) |
+| R3 Short sentences | 0% (0/6) | 100% (18/18) |
+| R4 Calm punctuation | 100% (6/6) | 100% (18/18) |
+| R5 Product name | 100% (4/4) | 100% (12/12) |
+| Facts and numbers kept | 96% (23/24) | 97% (70/72) |
+| Clean copy left alone | 80% (4/5) | 60% (9/15) |
+| Shortened by the right amount | 0% (0/3) | 89% (8/9) |
+| Names the right rule | 100% (32/32) | 93% (88/95) |
+| Usable JSON | 100% (24/24) | 97% (70/72) |
+
+`gemma4:12b` ran three times per passage on a home PC through Ollama, with thinking off (`LLM_REASONING_EFFORT=none`), on 29 December 2026. The raw replies are in `evals/results`, and CI re-scores them on every push.
+
+What the numbers say:
+
+- **The model earns its place on judgement, not word swaps.** The built-in rules match the same word lists the checks use, so their 100% scores there are expected. They can't split a long sentence or shorten a passage properly, and the model can.
+- **Its weak spot is leaving good copy alone.** It rewrote a 24-word sentence that was within the limit all three times: twice it split it, and once it added the product name for no reason.
+- **It can get stuck.** Given "leverage" as a finance term, it repeated the same sentence until it ran out of room in two of three runs. The app can't use an unfinished reply, so it falls back to the built-in rules or asks you to try again.
+- **The checks miss some invented claims.** They catch a changed fact or a new number, but not a new sentence. In one passing reply, the model added "Northwind will provide this update."
+- **24 passages is a small test.** It is enough to catch a bad prompt change, not to rank models.
+
+To test another model, set `LLM_*` and run `npm run eval -- --live`.
 
 ## The hard parts
 
@@ -83,7 +120,7 @@ components/                   editor, toolbar, hover card, changes panel, rules 
 - Works on one paragraph at a time. Selections that span paragraphs are refused with a message.
 - An accepted change takes the formatting at its start, so a change that crosses bold or italic text flattens it.
 - The streaming preview has no per-change reasons; those arrive with the final reply.
-- Mock mode only knows the rules a pattern can check (R1, R2, R4, R5) and can't follow free-text steering.
+- The built-in rules only know the rules a pattern can check (R1, R2, R4, R5) and can't follow free-text steering.
 - Daily request caps are kept in memory, per server instance. A shared store (e.g. Redis) would make them exact.
 - Single user.
 
@@ -91,12 +128,12 @@ components/                   editor, toolbar, hover card, changes panel, rules 
 
 - Two-person review with Yjs: shared suggestions, plus a record of who accepted what.
 - Hunks that are aware of formatting and can span paragraphs.
-- Brand rules editable in the UI, with an eval set (passages × rules) that tracks violations fixed and the share of changes users accept.
+- Brand rules editable in the UI, with the evals extended to track the share of changes users accept.
 - An audit log of every accepted change and its rule, for brand governance.
 
 ## Deploy
 
-Import the repo in Vercel and set the environment variables from `.env.example` in the project settings (never commit a key). Without a key it deploys in mock mode. Keep the daily caps on for a public link.
+Import the repo in Vercel and set the environment variables from `.env.example` in the project settings (never commit a key). Without a key it deploys in recorded mode. Keep the daily caps on for a public link.
 
 ## Stack
 

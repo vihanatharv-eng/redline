@@ -1,5 +1,6 @@
 import { NextResponse, type NextRequest } from "next/server";
 import { mockSuggest } from "@/lib/mock.ts";
+import { hasRecordings, NOT_RECORDED, RECORDED_MODEL, recordedSuggest } from "@/lib/recorded.ts";
 import { buildMessages, instructionFor, parseModelReply, REWRITE_SCHEMA } from "@/lib/prompt.ts";
 import { readChatDeltas, RewriteExtractor, type StreamEvent } from "@/lib/stream.ts";
 import type { SuggestAction, SuggestResponse } from "@/lib/types";
@@ -22,7 +23,16 @@ const config = () => ({
   model: process.env.LLM_MODEL || "gpt-6-luna",
   reasoningEffort: process.env.LLM_REASONING_EFFORT || "",
 });
-const isLive = () => Boolean(config().apiKey) && process.env.REDLINE_MOCK !== "1";
+const forceMock = () => process.env.REDLINE_MOCK === "1";
+const isLive = () => Boolean(config().apiKey) && !forceMock();
+/** With no key, sample passages replay a real model's saved answers. Anything else uses the built-in rules. */
+const isRecorded = () => !isLive() && !forceMock() && hasRecordings;
+
+/** The answer to give when no live model is available. */
+function offlineSuggest(text: string, action: SuggestAction): SuggestResponse {
+  if (!isRecorded()) return mockSuggest(text, action);
+  return recordedSuggest(text, action) ?? { ...mockSuggest(text, action), notice: NOT_RECORDED };
+}
 
 // In-memory daily caps. They reset on restart, which is fine for a demo link.
 const perIp = new Map<string, number>();
@@ -88,9 +98,8 @@ function failureNotice(status: number) {
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-/** Stream the built-in rules' rewrite word by word, so mock mode looks like the real thing. */
-async function streamMock(send: (e: StreamEvent) => void, text: string, action: SuggestAction, notice?: string) {
-  const result = mockSuggest(text, action);
+/** Stream a finished rewrite word by word, the way a live model would. */
+async function streamResult(send: (e: StreamEvent) => void, result: SuggestResponse) {
   const delay = Number(process.env.MOCK_STREAM_DELAY_MS ?? 28);
   const tokens = result.rewrite.split(/(\s+)/);
   let sofar = "";
@@ -101,8 +110,12 @@ async function streamMock(send: (e: StreamEvent) => void, text: string, action: 
       if (delay > 0) await sleep(delay);
     }
   }
-  send({ type: "done", ...result, ...(notice ? { notice } : {}) });
+  send({ type: "done", ...result });
 }
+
+/** A live request that can't be answered falls back to the built-in rules, and says so. */
+const streamMock = (send: (e: StreamEvent) => void, text: string, action: SuggestAction, notice: string) =>
+  streamResult(send, { ...mockSuggest(text, action), notice });
 
 async function streamLive(send: (e: StreamEvent) => void, text: string, action: SuggestAction, steer: string) {
   const res = await requestModel(text, instructionFor(action, steer), true);
@@ -159,7 +172,9 @@ function ndjson(run: (send: (e: StreamEvent) => void) => Promise<void>) {
 }
 
 export async function GET() {
-  return NextResponse.json({ mode: isLive() ? "live" : "mock", model: isLive() ? config().model : undefined });
+  if (isLive()) return NextResponse.json({ mode: "live", model: config().model });
+  if (isRecorded()) return NextResponse.json({ mode: "recorded", model: RECORDED_MODEL });
+  return NextResponse.json({ mode: "mock" });
 }
 
 export async function POST(req: NextRequest) {
@@ -186,13 +201,13 @@ export async function POST(req: NextRequest) {
   const capped = live && overLimit(req.headers.get("x-forwarded-for")?.split(",")[0]?.trim() || "local");
 
   if (wantStream) {
-    if (!live) return ndjson((send) => streamMock(send, text, action));
+    if (!live) return ndjson((send) => streamResult(send, offlineSuggest(text, action)));
     if (capped) return ndjson((send) => streamMock(send, text, action, NOTICE.cap));
     return ndjson((send) => streamLive(send, text, action, steer));
   }
 
   // Non-streaming JSON, kept for scripts and simple clients.
-  if (!live) return NextResponse.json(mockSuggest(text, action));
+  if (!live) return NextResponse.json(offlineSuggest(text, action));
   if (capped) return NextResponse.json({ ...mockSuggest(text, action), notice: NOTICE.cap });
   try {
     const res = await requestModel(text, instructionFor(action, steer), false);

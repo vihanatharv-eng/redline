@@ -17,9 +17,9 @@ export type ModelChange = {
 export type SuggestResponse = {
   rewrite: string;
   changes: ModelChange[];
-  mode: "live" | "mock";
+  mode: "live" | "recorded" | "mock";
   model?: string;
-  /** Set when a live request fell back to the built-in rules (no credit, daily cap, model error). */
+  /** Set when the rewrite fell back to the built-in rules (no recording, no credit, daily cap, model error). */
   notice?: string;
 };
 
