@@ -233,7 +233,7 @@ export default function RedlineEditor() {
                 ? `Rewrites come from ${mode.model}`
                 : mode?.mode === "recorded"
                   ? `Make on-brand and Shorten replay answers ${mode.model} gave for the sample text. Your own text and instructions use built-in rules.`
-                  : "No API key set: rewrites come from built-in rules, not a model"
+                  : "Rewrites come from built-in rules, not a model"
             }
           >
             {mode === null

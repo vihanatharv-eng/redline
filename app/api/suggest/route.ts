@@ -24,8 +24,9 @@ const config = () => ({
   reasoningEffort: process.env.LLM_REASONING_EFFORT || "",
 });
 const forceMock = () => process.env.REDLINE_MOCK === "1";
-const isLive = () => Boolean(config().apiKey) && !forceMock();
-/** With no key, sample passages replay a real model's saved answers. Anything else uses the built-in rules. */
+/** A key alone is not enough: live mode has to be switched on, so a public demo can't start spending by accident. */
+const isLive = () => Boolean(config().apiKey) && process.env.REDLINE_LIVE === "1" && !forceMock();
+/** When not live, sample passages replay a real model's saved answers. Anything else uses the built-in rules. */
 const isRecorded = () => !isLive() && !forceMock() && hasRecordings;
 
 /** The answer to give when no live model is available. */

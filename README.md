@@ -29,17 +29,17 @@ The sample brand, Northwind Analytics, is made up.
 
 ```bash
 npm install
-cp .env.example .env.local   # add LLM_API_KEY for live mode
+cp .env.example .env.local   # add LLM_API_KEY and set REDLINE_LIVE=1 for live mode
 npm run dev                  # http://localhost:3000
 npm test                     # unit tests for the diff, reply parsing, recordings and eval scoring
 npm run eval                 # score the saved model replies (see "Does the AI follow the rules?")
 ```
 
-Without an API key, the app runs in **recorded mode**. **Make on-brand** and **Shorten** replay the answers `gemma4:12b` gave for the three sample paragraphs. They are the first answers it gave, unedited, and are saved in `lib/recordings.json`. Any other text, and every **Steer** instruction, uses built-in pattern rules instead, and the status bar says so.
+By default, the app runs in **recorded mode**, with no AI calls. **Make on-brand** and **Shorten** replay the answers `gemma4:12b` gave for the three sample paragraphs. They are the first answers it gave, unedited, and are saved in `lib/recordings.json`. Any other text, and every **Steer** instruction, uses built-in pattern rules instead, and the status bar says so.
 
 Set `REDLINE_MOCK=1` to use only the built-in rules (**mock mode**).
 
-To use a real model, set `LLM_API_KEY`. Redline talks to any OpenAI-compatible endpoint, and `.env.example` has presets:
+To use a real model, set `LLM_API_KEY` and `REDLINE_LIVE=1`. A key alone does nothing, so a public demo can't start spending by accident. Redline talks to any OpenAI-compatible endpoint, and `.env.example` has presets:
 
 | Provider | Model | Cost per rewrite (approx.) | Notes |
 | --- | --- | --- | --- |
@@ -66,7 +66,7 @@ lib/hunks.ts                  word diff → hunks → document positions; stream
 lib/stream.ts                 partial-JSON extractor, SSE and NDJSON readers
 lib/prompt.ts                 prompt and defensive reply parsing
 lib/mock.ts                   rule-based stand-in for the model
-lib/recorded.ts               replays saved model answers when there is no key
+lib/recorded.ts               replays saved model answers when live mode is off
 evals/                        test passages, scoring and saved model replies
 lib/brand-rules.ts            the five rules and the sample copy
 components/                   editor, toolbar, hover card, changes panel, rules panel
@@ -133,7 +133,7 @@ To test another model, set `LLM_*` and run `npm run eval -- --live`.
 
 ## Deploy
 
-Import the repo in Vercel and set the environment variables from `.env.example` in the project settings (never commit a key). Without a key it deploys in recorded mode. Keep the daily caps on for a public link.
+Import the repo in Vercel and set the environment variables from `.env.example` in the project settings (never commit a key). It deploys in recorded mode unless `REDLINE_LIVE=1`. Keep the daily caps on for a public link.
 
 ## Stack
 
